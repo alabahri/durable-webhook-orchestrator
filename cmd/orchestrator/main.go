@@ -28,17 +28,36 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	port := envOrDefault("PORT", "8080")
 	secret := envOrDefault("WEBHOOK_SIGNING_SECRET", "dev-signing-secret-change-in-prod")
+	dbURL := os.Getenv("DATABASE_URL")
 	workers, _ := strconv.Atoi(envOrDefault("WORKER_CONCURRENCY", "8"))
 	if workers <= 0 {
 		workers = 8
 	}
 
-	store := outbox.NewMemoryOutboxStore(time.Now)
-	limiter := ratelimit.NewTokenBucketLimiter(50.0, 100, time.Now)
-	metrics := &observability.Metrics{}
-
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+
+	var store outbox.Store
+	if dbURL != "" {
+		pgStore, err := outbox.NewPostgresOutboxStore(ctx, dbURL, time.Now)
+		if err != nil {
+			logger.Error("failed to initialize PostgreSQL outbox store", "err", err)
+			os.Exit(1)
+		}
+		if err := pgStore.EnsureSchema(ctx); err != nil {
+			logger.Error("failed to apply PostgreSQL outbox schema", "err", err)
+			os.Exit(1)
+		}
+		defer pgStore.Close()
+		store = pgStore
+		logger.Info("using PostgreSQL FOR UPDATE SKIP LOCKED outbox store")
+	} else {
+		store = outbox.NewMemoryOutboxStore(time.Now)
+		logger.Info("DATABASE_URL not set; using in-memory outbox store")
+	}
+
+	limiter := ratelimit.NewTokenBucketLimiter(50.0, 100, time.Now)
+	metrics := &observability.Metrics{}
 
 	pool := worker.NewPool(store, limiter, metrics, logger, worker.Config{
 		NumWorkers:    workers,
@@ -50,6 +69,23 @@ func main() {
 		SigningSecret: secret,
 	})
 	pool.Start(ctx)
+
+	if rec, ok := store.(outbox.RecoveryStore); ok {
+		go func() {
+			ticker := time.NewTicker(15 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if n := rec.RecoverStaleDeliveries(time.Now().Add(-30 * time.Second)); n > 0 {
+						logger.Warn("recovered stale in-flight webhook deliveries", "count", n)
+					}
+				}
+			}
+		}()
+	}
 
 	srv := api.NewServer(store, metrics, false)
 	httpSrv := &http.Server{

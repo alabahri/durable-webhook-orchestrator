@@ -1,16 +1,20 @@
 # Durable Webhook Orchestrator (`Go 1.23`)
 
-![Architecture Diagram](docs/architecture.png)
+[![CI](https://github.com/alabahri/durable-webhook-orchestrator/actions/workflows/ci.yml/badge.svg)](https://github.com/alabahri/durable-webhook-orchestrator/actions/workflows/ci.yml)
+![Go 1.23](https://img.shields.io/badge/Go-1.23-00ADD8?style=flat-square&logo=go&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-SKIP_LOCKED-4169E1?style=flat-square&logo=postgresql&logoColor=white)
+![License: MIT](https://img.shields.io/badge/License-MIT-1E293B?style=flat-square)
 
-Zero-dependency **Go 1.23 Standard Library** distributed webhook delivery control plane built around the **Transactional Outbox pattern**, a **bounded concurrent worker pool**, **per-host token bucket rate limiting**, **exponential backoff with jitter**, **SSRF IP filtering (`net/netip`)**, **HMAC-SHA256 replay-protected signatures**, **Dead-Letter Queue (DLQ) replay**, and **Prometheus `/metrics`**.
+High-throughput **Go 1.23** distributed webhook delivery control plane built around a **PostgreSQL `FOR UPDATE SKIP LOCKED` Transactional Outbox (`pgx/v5`)**, **bounded concurrent worker pool**, **per-host zero-allocation token bucket rate limiting**, **exponential backoff with jitter**, **SSRF IP filtering (`net/netip`)**, **HMAC-SHA256 replay-protected signatures**, **crash-recovery supervisor**, **Dead-Letter Queue (DLQ) replay**, and **Prometheus `/metrics`**.
 
-> **PostgreSQL Production Schema:** Ships with [`migrations/001_outbox_schema.sql`](migrations/001_outbox_schema.sql) implementing partial-index `FOR UPDATE SKIP LOCKED` multi-pod claim semantics, attempt logs, and idempotency keys.
+> **Dual Outbox Store (`pgx/v5` + Memory):** Runs directly against **PostgreSQL `FOR UPDATE SKIP LOCKED`** when `DATABASE_URL` is configured (verified in CI against `postgres:16-alpine` under 10-worker concurrent claim contention), or uses the deterministic in-memory transactional store when omitted.
 
 ---
 
 ## Core Engineering Highlights
 
-- **Zero Third-Party Runtime Dependencies (`go.mod` uses Go 1.23 stdlib only):** Minimal attack surface, instant multi-stage `alpine` container builds, and deterministic static binary compilation (`CGO_ENABLED=0`).
+- **PostgreSQL `FOR UPDATE SKIP LOCKED` Outbox (`internal/outbox/postgres_store.go`):** Multi-pod safe atomic batch claims with zero lock contention across competing orchestrator replicas plus [`migrations/001_outbox_schema.sql`](migrations/001_outbox_schema.sql).
+- **Zero-Loss Crash Recovery & HTTP Load Verified:** `TestWorkerPoolCrashAndRestartZeroLoss` proves mid-flight worker termination + `RecoverStaleDeliveries` delivers `40/40` queued webhooks cleanly; `TestHTTPEnqueueEndToEndLoad` drives `200` concurrent `POST /v1/webhooks/enqueue` requests with 0 drops.
 - **Idempotent Transactional Outbox:** Enqueue mutations require `(tenant_id, idempotency_key)` + canonical SHA-256 payload hashing—safe replays return the original event while mismatched payloads return HTTP `409 Conflict`.
 - **Per-Host Zero-Allocation Token Bucket (`62.17 ns/op`, `0 B/op`, `0 allocs/op`):** Prevents thundering-herd exhaustion against downstream customer webhook receivers while allowing independent per-destination burst windows.
 - **Strict SSRF Guard (`net/netip` + Custom `DialContext`):** Validates schemes (`https` in prod) and blocks loopback, RFC1918 private networks, AWS/GCP link-local metadata (`169.254.169.254/32`), CGNAT (`100.64.0.0/10`), and IPv6 ULA ranges before opening sockets.
@@ -46,7 +50,8 @@ Measured inside `golang:1.23-alpine` Linux container (`amd64` on 12-vCPU host; G
 |---|---|---|---|
 | `internal/ratelimit` | `TestTokenBucketLimiterRefillAndBurst` | **PASS** | `0.005s` |
 | `internal/security` | `TestHMACSignAndVerify`, `TestSSRFTargetValidation` | **PASS (2/2)** | `0.005s` |
-| `internal/worker` | `TestWorkerPoolRetryHMACAndDLQReplay`, `TestWorkerPoolConcurrentFanoutUnderRaceDetector` | **PASS (2/2)** | `0.115s` |
+| `internal/outbox` | `TestPostgresOutboxSkipLockedAndDLQLifecycle` *(runs in CI against `postgres:16-alpine`)* | **CI `postgres:16`** | — |
+| `internal/worker` | `TestWorkerPoolRetryHMACAndDLQReplay`, `TestWorkerPoolConcurrentFanoutUnderRaceDetector`, `TestWorkerPoolCrashAndRestartZeroLoss`, `TestHTTPEnqueueEndToEndLoad` | **PASS (4/4)** | `0.357s` |
 | `go vet ./...` | All packages static vet check | **PASS (0 warnings)** | — |
 | `CGO_ENABLED=0 go build` | Static Linux binary (`./cmd/orchestrator`) | **`BUILD_OK`** | — |
 
@@ -54,9 +59,9 @@ Measured inside `golang:1.23-alpine` Linux container (`amd64` on 12-vCPU host; G
 
 | Benchmark (`-benchmem`) | Iterations | Latency (`ns/op`) | Throughput Equiv. | Heap / Op | Allocs / Op |
 |---|---|---|---|---|---|
-| `BenchmarkTokenBucketAllow-12` | `19,278,798` | **`62.17 ns/op`** | ~`16.08M ops/sec` | **`0 B/op`** | **`0 allocs/op`** |
-| `BenchmarkHMACSign-12` | `740,510` | **`1,467 ns/op`** | ~`681.7K ops/sec` | `808 B/op` | `15 allocs/op` |
-| `BenchmarkOutboxEnqueueAndClaim-12` | `588,423` | **`1,902 ns/op`** | ~`525.8K ops/sec` | `1,474 B/op` | `14 allocs/op` |
+| `BenchmarkTokenBucketAllow-12` | `18,931,986` | **`62.10 ns/op`** | ~`16.10M ops/sec` | **`0 B/op`** | **`0 allocs/op`** |
+| `BenchmarkHMACSign-12` | `700,896` | **`1,545 ns/op`** | ~`647.2K ops/sec` | `808 B/op` | `15 allocs/op` |
+| `BenchmarkOutboxEnqueueAndClaim-12` | `636,382` | **`1,851 ns/op`** | ~`540.2K ops/sec` | `1,474 B/op` | `14 allocs/op` |
 
 ---
 

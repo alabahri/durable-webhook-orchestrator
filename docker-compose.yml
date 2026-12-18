@@ -23,6 +23,7 @@ services:
     environment:
       PORT: "8080"
       WORKER_CONCURRENCY: "8"
+      DATABASE_URL: "postgres://postgres:postgres@postgres:5432/webhook_outbox?sslmode=disable"
       WEBHOOK_SIGNING_SECRET: ${WEBHOOK_SIGNING_SECRET:-replace-with-32-char-secret}
     depends_on:
       - postgres

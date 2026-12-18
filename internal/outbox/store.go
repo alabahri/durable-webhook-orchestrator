@@ -23,6 +23,11 @@ type Store interface {
 	ReplayDLQ(eventID string, now time.Time) (*domain.WebhookEvent, error)
 }
 
+// RecoveryStore allows worker supervisors to reset stale in-flight deliveries after crashes.
+type RecoveryStore interface {
+	RecoverStaleDeliveries(staleBefore time.Time) int
+}
+
 type MemoryOutboxStore struct {
 	mu          sync.Mutex
 	events      map[string]*domain.WebhookEvent
@@ -236,4 +241,22 @@ func (s *MemoryOutboxStore) ReplayDLQ(eventID string, now time.Time) (*domain.We
 	ev.NextAttemptAt = now.UTC()
 	ev.UpdatedAt = now.UTC()
 	return cloneEvent(ev), nil
+}
+
+func (s *MemoryOutboxStore) RecoverStaleDeliveries(staleBefore time.Time) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := s.nowFn().UTC()
+	recovered := 0
+	for _, ev := range s.events {
+		if ev.Status == domain.StatusDelivering && ev.UpdatedAt.Before(staleBefore) {
+			ev.Status = domain.StatusRetrying
+			ev.NextAttemptAt = now
+			ev.UpdatedAt = now
+			ev.LastError = "recovered after stale delivery timeout"
+			recovered++
+		}
+	}
+	return recovered
 }
