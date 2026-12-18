@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.23
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit & concurrency tests with race detector
+        run: go test -race -v ./...
+
+      - name: Run benchmarks
+        run: go test -bench=. -benchmem ./internal/worker
+
+      - name: Build binary
+        run: go build -o bin/orchestrator ./cmd/orchestrator
